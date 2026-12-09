@@ -1,0 +1,244 @@
+rules_version = '2';
+
+// Target edition: Cloud Firestore Standard ((default) database)
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: stations
+// Document ID: {stationId} (string, 1..128 chars, must match data.id)
+// Access Model: Shared workspace across authenticated team members.
+//   - Any authenticated user (request.auth != null) can read and delete stations.
+//   - Create and update enforce full schema validation, path-ID matching,
+//     creator/updater attribution, and immutable createdBy on update.
+//   - Note: updatedByEmail is stored on the shared station document and is
+//     visible to all authenticated users of the Firebase project.
+//
+// Fields (all 14 required, no extraneous fields allowed):
+//   - schemaVersion: int (required, must equal 1)
+//   - id: string (required, 1..128 chars, must equal {stationId})
+//   - nome: string (required, 1..200 chars)
+//   - endereco: string (required, 0..300 chars)
+//   - observacoes: string (required, 0..2000 chars)
+//   - updatedAt: string (required, 1..64 chars)
+//   - fuels: list (required, 1..50 items)
+//   - tanks: list (required, 0..100 items)
+//   - islands: list (required, 0..100 items)
+//   - pumps: list (required, 0..150 items)
+//   - references: list (required, 0..200 items)
+//   - createdBy: string (required, 1..128 chars, immutable after create, == auth.uid on create)
+//   - updatedBy: string (required, 1..128 chars, == auth.uid on create and update)
+//   - updatedByEmail: string (required, 0..254 chars, matches auth.token.email if present)
+//
+// Collection: auditLogs
+// Document ID: {logId} (string, 1..128 chars, must match data.id)
+// Access Model: Append-only, immutable audit trail for authenticated team members.
+//   - Any authenticated user (request.auth != null) can read audit logs.
+//   - Create enforces full schema validation, path-ID matching, actorUid == auth.uid,
+//     actorEmail == auth.token.email (when email claim exists), and
+//     serverTimestamp == request.time (must be written with FieldValue.serverTimestamp()).
+//   - Update and delete are strictly denied (immutable append-only log).
+//   - Note: actorEmail is visible to all authenticated users of the Firebase project.
+//
+// Fields (all 14 required, no extraneous fields allowed):
+//   - schemaVersion: int (required, must equal 1)
+//   - id: string (required, 1..128 chars, must equal {logId})
+//   - stationId: string (required, 1..128 chars)
+//   - stationName: string (required, 1..200 chars)
+//   - action: string (required, one of ['create', 'update', 'delete', 'restore', 'sync'])
+//   - summary: string (required, 1..500 chars)
+//   - changesCount: int (required, 0..500)
+//   - changes: list (required, 0..80 items)
+//   - actorUid: string (required, 1..128 chars, == auth.uid on create)
+//   - actorName: string (required, 0..120 chars)
+//   - actorEmail: string (required, 0..254 chars, matches auth.token.email if present)
+//   - createdAt: string (required, 1..64 chars)
+//   - serverTimestamp: timestamp (required, must equal request.time on create)
+//   - snapshotJson: string (required, 0..400000 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length bounds (inclusive)
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate that a field is a list within inclusive size bounds
+    function isValidListRange(field, minSize, maxSize) {
+      return request.resource.data[field] is list &&
+        request.resource.data[field].size() >= minSize &&
+        request.resource.data[field].size() <= maxSize;
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Verify that an email field matches the auth token email claim when present
+    function matchesAuthEmail(emailValue) {
+      return !('email' in request.auth.token) ||
+        emailValue == request.auth.token.email;
+    }
+
+    // Exact allowed and required fields for /stations/{stationId}
+    function stationFields() {
+      return [
+        'schemaVersion',
+        'id',
+        'nome',
+        'endereco',
+        'observacoes',
+        'updatedAt',
+        'fuels',
+        'tanks',
+        'islands',
+        'pumps',
+        'references',
+        'createdBy',
+        'updatedBy',
+        'updatedByEmail'
+      ];
+    }
+
+    // Exact allowed and required fields for /auditLogs/{logId}
+    function auditLogFields() {
+      return [
+        'schemaVersion',
+        'id',
+        'stationId',
+        'stationName',
+        'action',
+        'summary',
+        'changesCount',
+        'changes',
+        'actorUid',
+        'actorName',
+        'actorEmail',
+        'createdAt',
+        'serverTimestamp',
+        'snapshotJson'
+      ];
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidStation(data, stationId) {
+      return hasOnlyAllowedFields(stationFields()) &&
+        hasRequiredFields(stationFields()) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 1 &&
+        validStringLength('id', 1, 128) &&
+        data.id == stationId &&
+        validStringLength('nome', 1, 200) &&
+        validStringLength('endereco', 0, 300) &&
+        validStringLength('observacoes', 0, 2000) &&
+        validStringLength('updatedAt', 1, 64) &&
+        isValidListRange('fuels', 1, 50) &&
+        isValidListRange('tanks', 0, 100) &&
+        isValidListRange('islands', 0, 100) &&
+        isValidListRange('pumps', 0, 150) &&
+        isValidListRange('references', 0, 200) &&
+        validStringLength('createdBy', 1, 128) &&
+        validStringLength('updatedBy', 1, 128) &&
+        validStringLength('updatedByEmail', 0, 254);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields(auditLogFields()) &&
+        hasRequiredFields(auditLogFields()) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 1 &&
+        validStringLength('id', 1, 128) &&
+        data.id == logId &&
+        validStringLength('stationId', 1, 128) &&
+        validStringLength('stationName', 1, 200) &&
+        data.action is string &&
+        data.action in ['create', 'update', 'delete', 'restore', 'sync'] &&
+        validStringLength('summary', 1, 500) &&
+        data.changesCount is int &&
+        data.changesCount >= 0 &&
+        data.changesCount <= 500 &&
+        isValidListRange('changes', 0, 80) &&
+        validStringLength('actorUid', 1, 128) &&
+        validStringLength('actorName', 0, 120) &&
+        validStringLength('actorEmail', 0, 254) &&
+        validStringLength('createdAt', 1, 64) &&
+        data.serverTimestamp is timestamp &&
+        validStringLength('snapshotJson', 0, 400000);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /stations/{stationId} {
+      // Signed-in team members share read and delete access to all stations
+      allow read, delete: if isAuthenticated();
+
+      // Creating a station requires valid schema, authentic creator/updater UIDs, and verified email
+      allow create: if isAuthenticated() &&
+        isValidStation(request.resource.data, stationId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.updatedBy == request.auth.uid &&
+        matchesAuthEmail(request.resource.data.updatedByEmail);
+
+      // Updating a station requires valid schema, immutable createdBy, authentic updater UID, and verified email
+      allow update: if isAuthenticated() &&
+        isValidStation(request.resource.data, stationId) &&
+        areImmutableFieldsUnchanged(['createdBy']) &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.updatedBy == request.auth.uid &&
+        matchesAuthEmail(request.resource.data.updatedByEmail);
+    }
+
+    match /auditLogs/{logId} {
+      // Signed-in team members can read audit history
+      allow read: if isAuthenticated();
+
+      // Append-only audit log creation with authentic actor identity and server timestamp
+      allow create: if isAuthenticated() &&
+        isValidAuditLog(request.resource.data, logId) &&
+        request.resource.data.actorUid == request.auth.uid &&
+        matchesAuthEmail(request.resource.data.actorEmail) &&
+        request.resource.data.serverTimestamp == request.time;
+
+      // Audit logs are strictly immutable and tamper-proof
+      allow update, delete: if false;
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
